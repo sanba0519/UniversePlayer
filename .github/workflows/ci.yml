@@ -3,7 +3,9 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -12,11 +14,14 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  NDK_VERSION: 29.0.13113456
+
 jobs:
-  android:
-    name: Android compile
+  checks:
+    name: Compile & test
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
@@ -26,11 +31,54 @@ jobs:
       - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
       - name: Check UI layout and compile Kotlin sources and Android tests
         run: ./gradlew --build-cache :app:compileDebugAndroidTestKotlin :player:compileDebugAndroidTestKotlin
+      - name: Rust tests
+        run: cargo test --locked --manifest-path rust/player-core/Cargo.toml
 
-  rust:
-    name: Rust tests
+  release:
+    name: Build signed Release APK
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: cargo test --locked --manifest-path rust/player-core/Cargo.toml
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3
+      - name: Install NDK and Build Tools
+        run: sdkmanager "ndk;$NDK_VERSION" "build-tools;37.0.0"
+      - name: Install Rust Android targets
+        run: rustup target add aarch64-linux-android x86_64-linux-android
+      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+      - name: Build Release APK
+        run: ./gradlew assembleRelease --no-daemon
+      - name: Sign APK
+        run: |
+          set -euo pipefail
+          UNSIGNED=app/build/outputs/apk/release/app-release-unsigned.apk
+          SIGNED=app/build/outputs/apk/release/UniversePlayer-release.apk
+
+          keytool -genkeypair -v \
+            -keystore ci-keystore.jks \
+            -storepass android -keypass android \
+            -alias androiddebugkey \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=CI Build, OU=UniversePlayer, O=UniversePlayer, L=NA, ST=NA, C=US"
+
+          BUILD_TOOLS="$(ls -d "$ANDROID_HOME/build-tools"/* | sort -V | tail -1)"
+          "$BUILD_TOOLS/zipalign" -f -p 4 "$UNSIGNED" "$SIGNED"
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks ci-keystore.jks \
+            --ks-key-alias androiddebugkey \
+            --ks-pass pass:android \
+            --key-pass pass:android \
+            --v1-signing-enabled true --v2-signing-enabled true \
+            "$SIGNED"
+          "$BUILD_TOOLS/apksigner" verify --print-certs "$SIGNED"
+      - name: Upload Release APK
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: UniversePlayer-release
+          path: app/build/outputs/apk/release/UniversePlayer-release.apk
+          if-no-files-found: error
+          retention-days: 90
